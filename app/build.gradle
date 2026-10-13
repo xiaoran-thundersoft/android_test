@@ -5,12 +5,13 @@ plugins {
 android {
     namespace 'com.lightsail.camerabletest'
     compileSdk 35
+    buildToolsVersion "35.0.0"
 
     defaultConfig {
         applicationId 'com.lightsail.camerabletest'
         minSdk 23
         targetSdk 35
-        versionCode 1
-        versionName '1.0'
+        versionCode 4
+        versionName '1.3-record-playback'
     }
 }

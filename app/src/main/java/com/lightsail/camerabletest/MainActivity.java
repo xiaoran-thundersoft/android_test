@@ -106,6 +106,10 @@ public final class MainActivity extends Activity {
         title.setText("Camera BLE Test Receiver");
         title.setTextSize(22);
         root.addView(title);
+        Button record = new Button(this);
+        record.setText("录音 / Flash / BLE 2M 并发测试");
+        record.setOnClickListener(v -> startActivity(new android.content.Intent(this, RecordTestActivity.class)));
+        root.addView(record);
 
         scanButton = new Button(this);
         scanButton.setText("扫描耳机");

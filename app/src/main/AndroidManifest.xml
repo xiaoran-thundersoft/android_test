@@ -10,8 +10,9 @@
 
     <application
         android:allowBackup="false"
-        android:label="Camera BLE Test"
+        android:label="Headset BLE Test"
         android:theme="@style/AppTheme">
+        <activity android:name=".RecordTestActivity" android:exported="false" />
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
