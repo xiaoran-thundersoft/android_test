@@ -3,15 +3,20 @@ plugins {
 }
 
 android {
+    // 照片分支只构建新的照片入口，原音频页面源码继续保留在仓库。
+    sourceSets {
+        main.java.srcDirs = ['src/photo/java']
+    }
+
     namespace 'com.lightsail.camerabletest'
     compileSdk 35
     buildToolsVersion "35.0.0"
 
     defaultConfig {
-        applicationId 'com.lightsail.camerabletest'
+        applicationId 'com.lightsail.camerabletest.photos'
         minSdk 23
         targetSdk 35
-        versionCode 4
-        versionName '1.3-record-playback'
+        versionCode 5
+        versionName '2.0-photo-paths'
     }
 }

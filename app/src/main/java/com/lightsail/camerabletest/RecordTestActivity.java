@@ -82,7 +82,7 @@ public final class RecordTestActivity extends Activity {
     getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     adapter = ((BluetoothManager) getSystemService(BLUETOOTH_SERVICE)).getAdapter();
     LinearLayout root = new LinearLayout(this);
-    root.setOrientation(1);
+    root.setOrientation(LinearLayout.VERTICAL);
     root.setPadding(24, 24, 24, 24);
     ScrollView scroll = new ScrollView(this);
     scroll.addView(root);
@@ -205,9 +205,9 @@ public final class RecordTestActivity extends Activity {
   }
   private boolean permitted() {
     return Build.VERSION.SDK_INT >= 31
-        ? checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == 0
-            && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == 0
-        : checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == 0;
+        ? checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+            && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        : checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
   }
   private void scan() {
     if (!permitted()) {

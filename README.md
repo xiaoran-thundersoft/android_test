@@ -1,3 +1,10 @@
+# 当前照片三路径预研分支
+
+当前启动页为“TWS 照片预研”，使用独立包名，可与音频测试 App 同时安装。
+新界面、三条路径、固件前提与计时口径见 [PHOTO_PATHS.md](PHOTO_PATHS.md)。
+
+以下保留原相机和录音页面的历史说明。
+
 # Camera BLE Test APK
 
 Standalone Android receiver for the earphone `camera_ble_test` eShell command.
