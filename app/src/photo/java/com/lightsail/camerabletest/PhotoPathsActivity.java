@@ -11,6 +11,7 @@ import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.os.*;
+import android.util.Log;
 import android.view.View;
 import android.widget.*;
 
@@ -24,6 +25,7 @@ import java.util.*;
 /** 双连接照片实验台。主耳控制连接与所选照片连接各自维护 GATT 状态和写入队列。 */
 @SuppressLint("MissingPermission")
 public final class PhotoPathsActivity extends Activity {
+    private static final String TAG = "PhotoPaths";
     private static final UUID CONTROL_SERVICE =
             UUID.fromString("4746414e-0000-1000-8000-00805f9b34fb");
     private static final UUID CONTROL_TX = UUID.fromString("00005555-0000-1000-8000-00805f9b34fb");
@@ -386,10 +388,10 @@ public final class PhotoPathsActivity extends Activity {
         final int transport;
         final UUID service, txUuid, rxUuid;
         BluetoothGatt connection;
-        BluetoothGattCharacteristic rx;
+        BluetoothGattCharacteristic tx, rx;
         final ArrayDeque<PendingAck> writes = new ArrayDeque<>();
         PendingAck inflight;
-        boolean ready, closed, subscribed;
+        boolean ready, closed, subscribed, mtuKnown;
         int mtu = 23, txPhy, rxPhy;
         long connectNs, readyMs;
         final Runnable operationTimeout = () -> fail("连接/发现/订阅超时");
@@ -420,7 +422,7 @@ public final class PhotoPathsActivity extends Activity {
         }
 
         boolean current(BluetoothGatt g) {
-            return !destroyed && !closed && connection == g;
+            return g != null && !destroyed && !closed && connection == g;
         }
 
         String describe() {
@@ -435,6 +437,7 @@ public final class PhotoPathsActivity extends Activity {
             main.removeCallbacks(ackTimeout);
             writes.clear();
             inflight = null;
+            tx = null;
             rx = null;
             if (connection != null) {
                 BluetoothGatt old = connection;
@@ -456,15 +459,15 @@ public final class PhotoPathsActivity extends Activity {
         }
 
         void subscribe() {
-            BluetoothGattCharacteristic tx =
-                    connection.getService(service).getCharacteristic(txUuid);
+            // MTU 可能由系统提前通知。只有服务发现已校验并缓存 TX/RX 后才允许订阅。
+            if (closed || connection == null || tx == null || rx == null || subscribed) return;
             BluetoothGattDescriptor cccd = tx.getDescriptor(CCCD);
             if (cccd == null || !connection.setCharacteristicNotification(tx, true)) {
                 fail("照片 TX 缺少通知能力或 CCCD");
                 return;
             }
-            if (subscribed) return;
             subscribed = true;
+            Log.i(TAG, "CCCD write requested, primary=" + primary);
             cccd.setValue(BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
             if (!connection.writeDescriptor(cccd)) fail("CCCD 写入被拒绝");
         }
@@ -518,7 +521,7 @@ public final class PhotoPathsActivity extends Activity {
                                         fail("未发现照片服务，需要对应路径固件，status=" + code);
                                         return;
                                     }
-                                    BluetoothGattCharacteristic tx = svc.getCharacteristic(txUuid);
+                                    tx = svc.getCharacteristic(txUuid);
                                     rx = svc.getCharacteristic(rxUuid);
                                     if (tx == null
                                             || rx == null
@@ -534,7 +537,10 @@ public final class PhotoPathsActivity extends Activity {
                                         return;
                                     }
                                     // 经典 GATT 的 MTU 由 L2CAP 配置，跳过 LE 的 MTU/PHY 请求。
+                                    Log.i(TAG, "Photo service discovered, primary=" + primary);
+                                    // 提前收到的成功 MTU 结果可直接使用，避免重复发起协商。
                                     if (transport == BluetoothDevice.TRANSPORT_BREDR
+                                            || mtuKnown
                                             || !g.requestMtu(517)) subscribe();
                                 });
                     }
@@ -544,7 +550,18 @@ public final class PhotoPathsActivity extends Activity {
                         main.post(
                                 () -> {
                                     if (!current(g)) return;
-                                    if (code == 0) mtu = value;
+                                    if (code == 0) {
+                                        mtu = value;
+                                        mtuKnown = true;
+                                    }
+                                    Log.i(
+                                            TAG,
+                                            "MTU callback value="
+                                                    + value
+                                                    + " status="
+                                                    + code
+                                                    + " serviceReady="
+                                                    + (tx != null && rx != null));
                                     subscribe();
                                 });
                     }
@@ -554,7 +571,10 @@ public final class PhotoPathsActivity extends Activity {
                             BluetoothGatt g, BluetoothGattDescriptor descriptor, int code) {
                         main.post(
                                 () -> {
-                                    if (!current(g) || !CCCD.equals(descriptor.getUuid())) return;
+                                    if (!current(g)
+                                            || !subscribed
+                                            || ready
+                                            || !CCCD.equals(descriptor.getUuid())) return;
                                     if (code != 0) {
                                         fail("订阅失败，status=" + code);
                                         return;

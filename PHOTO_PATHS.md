@@ -64,3 +64,16 @@ java -cp /tmp/photo-protocol-tests PhotoProtocolTest
 
 协议测试包括已知 CRC、MTU 23 下的分片、最终半窗口、损坏数据、提前 END、超长图片、重复/缺失偏移及不匹配会话。
 APK 编译和协议测试不替代真实手机、双耳照片、ANCS、音频共存和换主测试。
+
+## v2.2 连接时序修复
+
+apk.log 中的两次崩溃均为 MTU 回调早于服务发现完成，订阅方法访问空的 BluetoothGattService。
+本版先记录 MTU，在服务发现完成并确认 TX/RX 特征后才写 CCCD，重复 MTU 回调不会重复订阅。
+收到提前成功的 MTU 结果时直接使用该结果。新增 PhotoPaths 日志记录 MTU、服务发现和 CCCD 提交顺序。
+
+```sh
+JAVA_HOME=/path/to/jdk17 python3 tests/test_photo_connection_order.py
+```
+
+此回归测试提取 Activity 的实际 subscribe/onServicesDiscovered/onMtuChanged 方法，在主机替身环境覆盖提前 MTU、服务先到、重复事件、失败 MTU、缺失服务/特征、经典 GATT 和旧连接事件。
+该检查不替代手机蓝牙栈实机连接验证。
