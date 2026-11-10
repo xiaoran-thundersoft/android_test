@@ -3,6 +3,7 @@ package com.lightsail.camerabletest;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.bluetooth.*;
 import android.bluetooth.le.*;
 import android.content.Intent;
@@ -44,6 +45,8 @@ public final class PhotoPathsActivity extends Activity {
     private TextView status, result, controlState, dataState, instructions;
     private ImageView preview;
     private ArrayAdapter<String> deviceRows;
+    private AlertDialog devicePicker;
+    private TextView selectedDevice;
     private Endpoint control, data;
     private Endpoint receiving;
     private long receiveStart, lastProgress;
@@ -75,13 +78,10 @@ public final class PhotoPathsActivity extends Activity {
         label(root, "方案 2、3 的 UUID 需与配套固件一致，默认值用于当前照片协议。");
         button(root, "扫描 BLE 设备", this::scanWithPermission);
         button(root, "列出已配对 BT 设备（方案 3）", this::listBonded);
-        ListView list = new ListView(this);
         deviceRows =
                 new ArrayAdapter<>(this, android.R.layout.simple_list_item_single_choice, rows);
-        list.setChoiceMode(ListView.CHOICE_MODE_SINGLE);
-        list.setAdapter(deviceRows);
-        list.setOnItemClickListener((p, v, position, id) -> selected = position);
-        root.addView(list, new LinearLayout.LayoutParams(-1, 360));
+        button(root, "选择设备 · 可滚动查看全部", this::showDevicePicker);
+        selectedDevice = label(root, "尚未选择设备");
         button(root, "连接所选主耳 · 保留控制连接", () -> connectSelected(true));
         button(root, "连接所选照片端 · 使用上方路径", () -> connectSelected(false));
         button(root, "仅断开照片连接（测试按需建连）", this::closeData);
@@ -194,13 +194,44 @@ public final class PhotoPathsActivity extends Activity {
         return true;
     }
 
-    private void scanWithPermission() {
-        if (!bluetoothReady()) return;
-        stopScan();
+    // 独立弹窗由系统 ListView 管理滚动，避免与主页 ScrollView 争抢竖向手势。
+    private void showDevicePicker() {
+        if (destroyed || (devicePicker != null && devicePicker.isShowing())) return;
+        AlertDialog picker =
+                new AlertDialog.Builder(this)
+                        .setTitle("选择设备（" + rows.size() + "）")
+                        .setSingleChoiceItems(
+                                deviceRows,
+                                selected,
+                                (dialog, position) -> {
+                                    selected = position;
+                                    selectedDevice.setText("已选设备\n" + rows.get(position));
+                                    dialog.dismiss();
+                                })
+                        .setNegativeButton("返回", null)
+                        .create();
+        devicePicker = picker;
+        picker.setOnDismissListener(
+                dialog -> {
+                    if (devicePicker == picker) devicePicker = null;
+                });
+        picker.show();
+        picker.getListView().setVerticalScrollBarEnabled(true);
+    }
+
+    private void resetDeviceSelection() {
+        if (devicePicker != null) devicePicker.dismiss();
         devices.clear();
         rows.clear();
         selected = -1;
+        selectedDevice.setText("尚未选择设备");
         deviceRows.notifyDataSetChanged();
+    }
+
+    private void scanWithPermission() {
+        if (!bluetoothReady()) return;
+        stopScan();
+        resetDeviceSelection();
         scanner = adapter.getBluetoothLeScanner();
         if (scanner == null) {
             status.setText("无法启动 BLE 扫描");
@@ -210,7 +241,8 @@ public final class PhotoPathsActivity extends Activity {
             scanner.startScan(scan);
             scanning = true;
             main.postDelayed(scanTimeout, 10000);
-            status.setText("扫描中，选择目标设备后连接");
+            status.setText("扫描中，可在设备弹窗内上下滑动，选中后点击连接主耳");
+            showDevicePicker();
         } catch (RuntimeException e) {
             status.setText("扫描失败 " + e.getMessage());
         }
@@ -247,6 +279,7 @@ public final class PhotoPathsActivity extends Activity {
                         + " · "
                         + source);
         deviceRows.notifyDataSetChanged();
+        if (devicePicker != null) devicePicker.setTitle("选择设备（" + rows.size() + "）");
     }
 
     private void stopScan() {
@@ -263,12 +296,11 @@ public final class PhotoPathsActivity extends Activity {
     private void listBonded() {
         if (!bluetoothReady()) return;
         stopScan();
-        devices.clear();
-        rows.clear();
-        selected = -1;
+        resetDeviceSelection();
         for (BluetoothDevice d : adapter.getBondedDevices()) addDevice(d, "已配对 BT");
         deviceRows.notifyDataSetChanged();
         status.setText("选择已配对的耳机经典蓝牙端点");
+        showDevicePicker();
     }
 
     private void connectSelected(boolean primary) {
@@ -811,6 +843,7 @@ public final class PhotoPathsActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (devicePicker != null) devicePicker.dismiss();
         failTrial("测试页面关闭");
         stopScan();
         if (data != null) data.close();
