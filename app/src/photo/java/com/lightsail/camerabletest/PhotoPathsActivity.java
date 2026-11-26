@@ -30,9 +30,15 @@ public final class PhotoPathsActivity extends Activity {
             UUID.fromString("4746414e-0000-1000-8000-00805f9b34fb");
     private static final UUID CONTROL_TX = UUID.fromString("00005555-0000-1000-8000-00805f9b34fb");
     private static final UUID CONTROL_RX = UUID.fromString("00006666-0000-1000-8000-00805f9b34fb");
+    private static final UUID DIRECT_SERVICE =
+            UUID.fromString("9477de01-ec3c-4976-b014-eee956ca0d29");
+    private static final UUID DIRECT_TX = UUID.fromString("9477de02-ec3c-4976-b014-eee956ca0d29");
+    private static final UUID DIRECT_RX = UUID.fromString("9477de03-ec3c-4976-b014-eee956ca0d29");
+    private static final int DIRECT_ROUTE = 2;
+    private static final String DIRECT_ADDRESS = "A0:90:B5:0C:64:9A";
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final String[] ROUTES = {
-        "主耳 BLE 基线", "方案 1 · 副耳 TWS → 主耳 BLE", "方案 2 · 副耳独立 BLE", "方案 3 · GATT over BR/EDR"
+        "主耳 BLE 基线", "旧方案 1 · 副耳 TWS → 主耳 BLE", "方案 2 · 副耳独立 BLE", "方案 3 · GATT over BR/EDR"
     };
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Map<String, BluetoothDevice> devices = new LinkedHashMap<>();
@@ -41,12 +47,15 @@ public final class PhotoPathsActivity extends Activity {
     private BluetoothAdapter adapter;
     private BluetoothLeScanner scanner;
     private boolean scanning, destroyed;
-    private int selected = -1, route;
+    private int selected = -1, route = DIRECT_ROUTE;
     private Spinner routeView, workload;
+    private LinearLayout classicOptions;
     private EditText serviceInput, txInput, rxInput;
     private TextView status, result, controlState, dataState, instructions;
     private ImageView preview;
     private ArrayAdapter<String> deviceRows;
+    private BluetoothLeScanner photoScanner;
+    private boolean foreground;
     private AlertDialog devicePicker;
     private TextView selectedDevice;
     private Endpoint control, data;
@@ -56,7 +65,10 @@ public final class PhotoPathsActivity extends Activity {
     private PhotoProtocol.Event completed;
     private final PhotoProtocol protocol = new PhotoProtocol();
     private final Runnable scanTimeout = this::stopScan;
-    private final Runnable receiveTimeout = () -> failTrial("15 秒没有收到下一片照片数据或最终 ACK 确认");
+    private final Runnable receiveTimeout =
+            () -> {
+                if (receiving != null) receiving.fail("15 秒没有收到下一片照片数据或最终 ACK 确认");
+            };
 
     @Override
     public void onCreate(Bundle state) {
@@ -72,24 +84,34 @@ public final class PhotoPathsActivity extends Activity {
         TextView title = label(root, "TWS 照片三路径验证");
         title.setTextSize(22);
         routeView = spinner(root, ROUTES);
+        routeView.setSelection(DIRECT_ROUTE);
         workload = spinner(root, new String[] {"无线空闲", "A2DP 播歌中（手动标记）"});
         instructions = label(root, "");
-        serviceInput = input(root, "照片服务 UUID", CONTROL_SERVICE.toString());
-        txInput = input(root, "照片通知 TX UUID", CONTROL_TX.toString());
-        rxInput = input(root, "照片回执 RX UUID", CONTROL_RX.toString());
-        label(root, "方案 2、3 的 UUID 需与配套固件一致，默认值用于当前照片协议。");
+        label(root, "副耳照片地址 " + DIRECT_ADDRESS);
         button(root, "扫描 BLE 设备", this::scanWithPermission);
-        button(root, "列出已配对 BT 设备（方案 3）", this::listBonded);
+        classicOptions = new LinearLayout(this);
+        classicOptions.setOrientation(LinearLayout.VERTICAL);
+        root.addView(classicOptions);
+        serviceInput = input(classicOptions, "经典照片服务 UUID", CONTROL_SERVICE.toString());
+        txInput = input(classicOptions, "照片通知 TX UUID", CONTROL_TX.toString());
+        rxInput = input(classicOptions, "照片回执 RX UUID", CONTROL_RX.toString());
+        button(classicOptions, "列出已配对 BT 设备", this::listBonded);
+        button(classicOptions, "连接所选经典照片端", () -> connectSelected(false));
         deviceRows =
                 new ArrayAdapter<>(this, android.R.layout.simple_list_item_single_choice, rows);
         button(root, "选择设备 · 可滚动查看全部", this::showDevicePicker);
         selectedDevice = label(root, "尚未选择设备");
         button(root, "连接所选主耳 · 保留控制连接", () -> connectSelected(true));
-        button(root, "连接所选照片端 · 使用上方路径", () -> connectSelected(false));
-        button(root, "仅断开照片连接（测试按需建连）", this::closeData);
+        button(
+                root,
+                "停止等待并断开照片连接",
+                () -> {
+                    stopPhotoScan();
+                    closeData();
+                });
         controlState = label(root, "主耳控制连接尚未建立");
         dataState = label(root, "照片连接尚未建立");
-        status = label(root, "先选主耳并连接。方案 1 在主耳控制连接上接收照片。");
+        status = label(root, "连接主耳后，App 自动等待副耳拍照");
         result = label(root, "结果会保存在本应用 files/photo-results/，也可通过下方按钮分享报告。");
         preview = new ImageView(this);
         preview.setAdjustViewBounds(true);
@@ -98,6 +120,7 @@ public final class PhotoPathsActivity extends Activity {
                 root,
                 "本轮停止并断开连接",
                 () -> {
+                    stopPhotoScan();
                     failTrial("用户停止");
                     closeData();
                     if (control != null) control.close();
@@ -112,11 +135,13 @@ public final class PhotoPathsActivity extends Activity {
                     public void onItemSelected(
                             AdapterView<?> parent, View v, int position, long id) {
                         if (route != position) {
+                            stopPhotoScan();
                             failTrial("切换测试路径");
                             closeData();
                             route = position;
                         }
                         updateInstructions();
+                        startPhotoScan();
                     }
                 });
         updateInstructions();
@@ -156,15 +181,15 @@ public final class PhotoPathsActivity extends Activity {
     }
 
     private void updateInstructions() {
+        classicOptions.setVisibility(route == 3 ? View.VISIBLE : View.GONE);
         String[] text = {
             "App 连接主耳后，在主耳串口执行 ble_photo_sample 0/1/2，真拍用 ble_camera_test 0 85 1。",
-            "App 连接主耳。在副耳串口执行 photo_relay on，等待应答后执行 ble_photo_sample 0/1/2 或 ble_camera_test 0 85"
-                    + " 1。",
-            "先保留主耳控制连接，再连接副耳的独立照片广播。当前基线固件尚未提供该广播，需配套固件后测。",
+            "供旧版 TWS 中继固件复测。当前耳机固件的副耳照片命令使用方案 2。",
+            "连接主耳后自动发现副耳 " + DIRECT_ADDRESS + "。两耳均可用 ble_photo_sample 1 测样图，"
+                    + "或用 ble_camera_test 0 85 1 真拍。请依次在两耳触发，结果按实际收图通道记录。",
             "先保留主耳控制连接，再从已配对 BT 设备连接经典 GATT 照片服务。当前基线固件尚未提供该服务。用固件日志区分副耳直传与主耳中继。"
         };
-        instructions.setText(
-                text[route] + "\n照片由耳机串口触发，App 计时从收到 START 开始。当前协议未提供 App 拍照命令和副耳自动发现消息。");
+        instructions.setText(text[route] + "\n照片由耳机串口触发，端到端时间见触发耳机的日志。");
     }
 
     private boolean permissions() {
@@ -230,8 +255,93 @@ public final class PhotoPathsActivity extends Activity {
         deviceRows.notifyDataSetChanged();
     }
 
+    private void startPhotoScan() {
+        if (!foreground
+                || destroyed
+                || route != DIRECT_ROUTE
+                || !permissions()
+                || scanning
+                || photoScanner != null
+                || data != null
+                || control == null
+                || !control.ready) return;
+        try {
+            BluetoothLeScanner next = adapter.getBluetoothLeScanner();
+            if (next == null) throw new IllegalStateException("扫描器不可用");
+            next.startScan(
+                    Collections.singletonList(
+                            new ScanFilter.Builder()
+                                    .setServiceUuid(new ParcelUuid(DIRECT_SERVICE))
+                                    .setDeviceAddress(DIRECT_ADDRESS)
+                                    .build()),
+                    new ScanSettings.Builder()
+                            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+                            .build(),
+                    photoScan);
+            photoScanner = next;
+            status.setText("主耳已就绪，自动等待副耳拍照");
+        } catch (RuntimeException e) {
+            stopPhotoScan();
+            status.setText("照片扫描失败 " + e.getMessage());
+        }
+    }
+
+    private void stopPhotoScan() {
+        BluetoothLeScanner previous = photoScanner;
+        photoScanner = null;
+        if (previous != null && permissions()) {
+            try {
+                previous.stopScan(photoScan);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "停止照片扫描失败", e);
+            }
+        }
+    }
+
+    private final ScanCallback photoScan =
+            new ScanCallback() {
+                @Override
+                public void onScanResult(int type, ScanResult result) {
+                    long discovered = System.nanoTime();
+                    main.post(
+                            () -> {
+                                if (!foreground
+                                        || route != DIRECT_ROUTE
+                                        || photoScanner == null
+                                        || data != null
+                                        || control == null
+                                        || !control.ready) return;
+                                BluetoothDevice device = result.getDevice();
+                                if (!DIRECT_ADDRESS.equals(device.getAddress())) return;
+                                stopPhotoScan();
+                                Endpoint next =
+                                        new Endpoint(
+                                                false,
+                                                BluetoothDevice.TRANSPORT_LE,
+                                                DIRECT_SERVICE,
+                                                DIRECT_TX,
+                                                DIRECT_RX);
+                                next.discoveredNs = discovered;
+                                data = next;
+                                next.open(device);
+                                updateState();
+                            });
+                }
+
+                @Override
+                public void onScanFailed(int code) {
+                    main.post(
+                            () -> {
+                                if (photoScanner == null) return;
+                                stopPhotoScan();
+                                status.setText("副耳照片扫描失败，状态 " + code);
+                            });
+                }
+            };
+
     private void scanWithPermission() {
         if (!bluetoothReady()) return;
+        stopPhotoScan();
         stopScan();
         resetDeviceSelection();
         scanner = adapter.getBluetoothLeScanner();
@@ -307,6 +417,11 @@ public final class PhotoPathsActivity extends Activity {
 
     private void connectSelected(boolean primary) {
         if (!bluetoothReady()) return;
+        if (!primary && route == DIRECT_ROUTE) {
+            startPhotoScan();
+            return;
+        }
+        stopPhotoScan();
         if (selected < 0 || selected >= devices.size()) {
             status.setText("请先选择设备");
             return;
@@ -353,8 +468,9 @@ public final class PhotoPathsActivity extends Activity {
         }
     }
 
-    private Endpoint expectedReceiver() {
-        return route < 2 ? control : data;
+    private boolean acceptsPhotosFrom(Endpoint endpoint) {
+        if (endpoint == control) return route < 2 || route == DIRECT_ROUTE;
+        return endpoint == data && route >= 2;
     }
 
     private void closeData() {
@@ -394,6 +510,8 @@ public final class PhotoPathsActivity extends Activity {
         boolean ready, closed, subscribed, mtuKnown;
         int mtu = 23, txPhy, rxPhy;
         long connectNs, readyMs;
+        long discoveredNs, connectedNs;
+        boolean photoStarted;
         final Runnable operationTimeout = () -> fail("连接/发现/订阅超时");
         final Runnable ackTimeout = () -> fail("ACK 写响应超时");
 
@@ -453,9 +571,29 @@ public final class PhotoPathsActivity extends Activity {
         void fail(String reason) {
             if (closed) return;
             if (receiving == this || (primary && receiving != null)) failTrial(reason);
+            if (primary) {
+                stopPhotoScan();
+                if (data != null && data.discoveredNs != 0) closeData();
+            }
+            if (discoveredNs != 0 && !photoStarted) {
+                try {
+                    JSONObject record = new JSONObject();
+                    record.put("startedAtMs", System.currentTimeMillis());
+                    record.put("path", ROUTES[DIRECT_ROUTE]);
+                    record.put("success", false);
+                    record.put("error", reason);
+                    record.put(
+                            "discoveryToFailureMs", (System.nanoTime() - discoveredNs) / 1000000);
+                    store(record, null);
+                } catch (Exception e) {
+                    Log.w(TAG, "记录建连失败出错", e);
+                }
+            }
             close();
+            if (discoveredNs != 0 && data == this) data = null;
             status.setText(reason);
             updateState();
+            if (discoveredNs != 0) startPhotoScan();
         }
 
         void subscribe() {
@@ -506,8 +644,11 @@ public final class PhotoPathsActivity extends Activity {
                                         fail("连接结束，GATT status=" + statusCode);
                                         return;
                                     }
-                                    if (state == BluetoothGatt.STATE_CONNECTED
-                                            && !g.discoverServices()) fail("服务发现请求被拒绝");
+                                    if (state != BluetoothGatt.STATE_CONNECTED) return;
+                                    connectedNs = System.nanoTime();
+                                    if (!g.discoverServices()) {
+                                        fail("服务发现请求被拒绝");
+                                    }
                                 });
                     }
 
@@ -582,6 +723,8 @@ public final class PhotoPathsActivity extends Activity {
                                     ready = true;
                                     readyMs = (System.nanoTime() - connectNs) / 1000000;
                                     main.removeCallbacks(operationTimeout);
+                                    if (discoveredNs != 0)
+                                        main.postDelayed(operationTimeout, 15000);
                                     if (transport == BluetoothDevice.TRANSPORT_LE) {
                                         g.requestConnectionPriority(
                                                 BluetoothGatt.CONNECTION_PRIORITY_HIGH);
@@ -592,7 +735,11 @@ public final class PhotoPathsActivity extends Activity {
                                                     BluetoothDevice.PHY_OPTION_NO_PREFERRED);
                                     }
                                     updateState();
-                                    status.setText("测试通道已就绪，按页面提示在耳机串口触发照片");
+                                    status.setText(
+                                            discoveredNs != 0
+                                                    ? "照片连接已就绪，等待副耳 JPEG"
+                                                    : "测试通道已就绪，按页面提示在耳机串口触发照片");
+                                    if (primary) startPhotoScan();
                                 });
                     }
 
@@ -653,7 +800,11 @@ public final class PhotoPathsActivity extends Activity {
     }
 
     private void receive(Endpoint endpoint, byte[] frame) {
-        if (endpoint != expectedReceiver() || !endpoint.ready || !PhotoProtocol.isPhoto(frame))
+        // 一次只处理一张照片，防止两条连接上的分片和回执串到同一个会话。
+        if ((receiving != null && receiving != endpoint)
+                || !acceptsPhotosFrom(endpoint)
+                || !endpoint.ready
+                || !PhotoProtocol.isPhoto(frame))
             return;
         if (route >= 2 && (control == null || !control.ready)) {
             endpoint.fail("主耳控制连接已断开，本轮实验终止");
@@ -661,12 +812,13 @@ public final class PhotoPathsActivity extends Activity {
         }
         try {
             if (frame.length >= 4 && frame[3] == 1 && trial == null) {
+                endpoint.photoStarted = true;
                 receiveStart = System.nanoTime();
                 lastProgress = receiveStart;
                 receiving = endpoint;
                 trial = new JSONObject();
                 trial.put("startedAtMs", System.currentTimeMillis());
-                trial.put("path", ROUTES[route]);
+                trial.put("path", ROUTES[route == DIRECT_ROUTE && endpoint == control ? 0 : route]);
                 trial.put("workload", workload.getSelectedItem().toString());
                 trial.put(
                         "requestedTransport",
@@ -678,6 +830,16 @@ public final class PhotoPathsActivity extends Activity {
                         "connectionAgeAtStartMs",
                         (System.nanoTime() - endpoint.connectNs) / 1000000);
                 trial.put("setupIncludesScan", false);
+                if (endpoint.discoveredNs != 0) {
+                    trial.put(
+                            "discoveryToConnectMs",
+                            (endpoint.connectedNs - endpoint.discoveredNs) / 1000000);
+                    trial.put(
+                            "discoveryToReadyMs",
+                            (endpoint.connectNs - endpoint.discoveredNs) / 1000000
+                                    + endpoint.readyMs);
+                    main.removeCallbacks(endpoint.operationTimeout);
+                }
                 trial.put("photoRequestToReceiveMs", JSONObject.NULL);
                 trial.put(
                         "androidMtu",
@@ -705,7 +867,8 @@ public final class PhotoPathsActivity extends Activity {
                 trial.put(
                         "expectedCrc32",
                         String.format(Locale.US, "%08X", PhotoProtocol.u32(frame, 10)));
-                status.setText("收到 START，session=" + event.session + "，" + event.size + " B");
+                status.setText(trial.getString("path") + " 收到 START，session=" + event.session
+                        + "，" + event.size + " B");
             }
             if (event.type == 2 && System.nanoTime() - lastProgress >= 250000000L) {
                 status.setText("接收中 " + event.received + " / " + event.size + " B");
@@ -747,7 +910,7 @@ public final class PhotoPathsActivity extends Activity {
                                 if (decoded != null) preview.setImageBitmap(decoded);
                                 store(record, event.valid ? event.jpeg : null);
                             } catch (Exception e) {
-                                failTrial("报告保存失败 " + e.getMessage());
+                                endpoint.fail("报告保存失败 " + e.getMessage());
                                 return;
                             }
                             main.removeCallbacks(receiveTimeout);
@@ -758,11 +921,14 @@ public final class PhotoPathsActivity extends Activity {
                                     event.valid
                                             ? "整图 CRC 校验通过且 END ACK 写响应成功，实测路径见固件日志"
                                             : "图片 CRC 或长度校验失败，已确认错误回执");
+                            if (endpoint.discoveredNs != 0 && data == endpoint) {
+                                closeData();
+                                startPhotoScan();
+                            }
                         });
             } else if (event.ack != null) endpoint.queue(event.ack, null);
         } catch (Exception e) {
-            failTrial(e.getMessage());
-            if (!endpoint.closed) endpoint.fail("照片协议错误 " + e.getMessage());
+            endpoint.fail("照片协议错误 " + e.getMessage());
         }
     }
 
@@ -861,8 +1027,23 @@ public final class PhotoPathsActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        foreground = true;
+        startPhotoScan();
+    }
+
+    @Override
+    protected void onStop() {
+        foreground = false;
+        stopPhotoScan();
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
         destroyed = true;
+        stopPhotoScan();
         if (devicePicker != null) devicePicker.dismiss();
         failTrial("测试页面关闭");
         stopScan();

@@ -16,7 +16,7 @@ android {
         applicationId 'com.lightsail.camerabletest.photos'
         minSdk 23
         targetSdk 35
-        versionCode 7
-        versionName '2.2-photo-paths'
+        versionCode 11
+        versionName '2.6-photo-compare'
     }
 }
