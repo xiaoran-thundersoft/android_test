@@ -21,6 +21,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /** 双连接照片实验台。主耳控制连接与所选照片连接各自维护 GATT 状态和写入队列。 */
 @SuppressLint("MissingPermission")
@@ -64,6 +66,7 @@ public final class PhotoPathsActivity extends Activity {
     private JSONObject trial;
     private PhotoProtocol.Event completed;
     private final PhotoProtocol protocol = new PhotoProtocol();
+    private final ExecutorService ioExecutor = Executors.newSingleThreadExecutor();
     private final Runnable scanTimeout = this::stopScan;
     private final Runnable receiveTimeout =
             () -> {
@@ -646,6 +649,10 @@ public final class PhotoPathsActivity extends Activity {
                                     }
                                     if (state != BluetoothGatt.STATE_CONNECTED) return;
                                     connectedNs = System.nanoTime();
+                                    if (transport == BluetoothDevice.TRANSPORT_LE) {
+                                        g.requestConnectionPriority(
+                                                BluetoothGatt.CONNECTION_PRIORITY_HIGH);
+                                    }
                                     if (!g.discoverServices()) {
                                         fail("服务发现请求被拒绝");
                                     }
@@ -728,11 +735,22 @@ public final class PhotoPathsActivity extends Activity {
                                     if (transport == BluetoothDevice.TRANSPORT_LE) {
                                         g.requestConnectionPriority(
                                                 BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-                                        if (Build.VERSION.SDK_INT >= 26)
-                                            g.setPreferredPhy(
-                                                    BluetoothDevice.PHY_LE_2M_MASK,
-                                                    BluetoothDevice.PHY_LE_2M_MASK,
-                                                    BluetoothDevice.PHY_OPTION_NO_PREFERRED);
+                                        if (Build.VERSION.SDK_INT >= 26) {
+                                            main.postDelayed(
+                                                    () -> {
+                                                        if (current(g)
+                                                                && txPhy
+                                                                        != BluetoothDevice
+                                                                                .PHY_LE_2M) {
+                                                            g.setPreferredPhy(
+                                                                    BluetoothDevice.PHY_LE_2M_MASK,
+                                                                    BluetoothDevice.PHY_LE_2M_MASK,
+                                                                    BluetoothDevice
+                                                                            .PHY_OPTION_NO_PREFERRED);
+                                                        }
+                                                    },
+                                                    200);
+                                        }
                                     }
                                     updateState();
                                     status.setText(
@@ -858,44 +876,27 @@ public final class PhotoPathsActivity extends Activity {
             if (trial == null || receiving != endpoint)
                 throw new IllegalArgumentException("收到没有 START 的照片分片");
             trial.put("session", event.session);
-            trial.put("bytes", event.size);
+            if (event.type == 3) trial.put("bytes", event.size);
             trial.put("received", event.received);
             main.removeCallbacks(receiveTimeout);
             main.postDelayed(receiveTimeout, 15000);
             if (event.type == 1) {
-                trial.put("firmwareMtu", PhotoProtocol.u16(frame, 15));
-                trial.put(
-                        "expectedCrc32",
-                        String.format(Locale.US, "%08X", PhotoProtocol.u32(frame, 10)));
-                status.setText(trial.getString("path") + " 收到 START，session=" + event.session
-                        + "，" + event.size + " B");
+                trial.put("protocolVersion", PhotoProtocol.VERSION);
+                trial.put("firmwareMtu", PhotoProtocol.u16(frame, 10));
+                status.setText(trial.getString("path") + " 收到 START，session=" + event.session);
             }
             if (event.type == 2 && System.nanoTime() - lastProgress >= 250000000L) {
-                status.setText("接收中 " + event.received + " / " + event.size + " B");
+                status.setText("已接收 " + event.received + " B");
                 lastProgress = System.nanoTime();
             }
             if (event.type == 3) {
+                trial.put("expectedCrc32", String.format(Locale.US, "%08X", PhotoProtocol.u32(frame, 10)));
                 completed = event;
                 trial.put("receiveMs", (System.nanoTime() - receiveStart) / 1000000.0);
                 trial.put("crc32", String.format(Locale.US, "%08X", event.crc));
                 trial.put("contentPass", event.valid);
                 trial.put("androidTxPhy", endpoint.txPhy);
                 trial.put("androidRxPhy", endpoint.rxPhy);
-                Bitmap bitmap = null;
-                if (event.valid) {
-                    BitmapFactory.Options bounds = new BitmapFactory.Options();
-                    bounds.inJustDecodeBounds = true;
-                    BitmapFactory.decodeByteArray(event.jpeg, 0, event.jpeg.length, bounds);
-                    BitmapFactory.Options options = new BitmapFactory.Options();
-                    options.inSampleSize = 1;
-                    while (Math.max(bounds.outWidth, bounds.outHeight) / options.inSampleSize
-                            > 1024) options.inSampleSize *= 2;
-                    bitmap =
-                            BitmapFactory.decodeByteArray(
-                                    event.jpeg, 0, event.jpeg.length, options);
-                }
-                trial.put("decodePass", bitmap != null);
-                final Bitmap decoded = bitmap;
                 final JSONObject record = trial;
                 endpoint.queue(
                         event.ack,
@@ -906,9 +907,6 @@ public final class PhotoPathsActivity extends Activity {
                                 record.put(
                                         "ackConfirmedMs",
                                         (System.nanoTime() - receiveStart) / 1000000.0);
-                                record.put("success", event.valid && decoded != null);
-                                if (decoded != null) preview.setImageBitmap(decoded);
-                                store(record, event.valid ? event.jpeg : null);
                             } catch (Exception e) {
                                 endpoint.fail("报告保存失败 " + e.getMessage());
                                 return;
@@ -919,12 +917,13 @@ public final class PhotoPathsActivity extends Activity {
                             receiving = null;
                             status.setText(
                                     event.valid
-                                            ? "整图 CRC 校验通过且 END ACK 写响应成功，实测路径见固件日志"
+                                            ? "整图 CRC 校验通过且 END ACK 写响应成功，正在保存结果"
                                             : "图片 CRC 或长度校验失败，已确认错误回执");
                             if (endpoint.discoveredNs != 0 && data == endpoint) {
                                 closeData();
                                 startPhotoScan();
                             }
+                            ioExecutor.execute(() -> decodeAndStore(record, event));
                         });
             } else if (event.ack != null) endpoint.queue(event.ack, null);
         } catch (Exception e) {
@@ -955,11 +954,16 @@ public final class PhotoPathsActivity extends Activity {
         }
     }
 
-    private void store(JSONObject record, byte[] jpeg) throws Exception {
+    private File resolveResultDir() {
         File directory = getExternalFilesDir("photo-results");
         if (directory == null) directory = new File(getFilesDir(), "photo-results");
         if (!directory.isDirectory() && !directory.mkdirs())
             throw new IllegalStateException("无法创建照片结果目录");
+        return directory;
+    }
+
+    private String writeResultFiles(JSONObject record, byte[] jpeg) throws Exception {
+        File directory = resolveResultDir();
         String id = record.getLong("startedAtMs") + "-" + System.nanoTime();
         if (jpeg != null) {
             File file = new File(directory, id + ".jpg");
@@ -968,11 +972,53 @@ public final class PhotoPathsActivity extends Activity {
             }
             record.put("jpegFile", file.getName());
         }
+        String serialized = record.toString(2);
         try (FileOutputStream out = new FileOutputStream(new File(directory, id + ".json"))) {
-            out.write(record.toString(2).getBytes(StandardCharsets.UTF_8));
+            out.write(serialized.getBytes(StandardCharsets.UTF_8));
         }
+        return serialized;
+    }
+
+    private void decodeAndStore(JSONObject record, PhotoProtocol.Event event) {
+        Bitmap bitmap = null;
+        if (event.valid) {
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(event.jpeg, 0, event.jpeg.length, bounds);
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = 1;
+            while (Math.max(bounds.outWidth, bounds.outHeight) / options.inSampleSize > 1024)
+                options.inSampleSize *= 2;
+            bitmap = BitmapFactory.decodeByteArray(event.jpeg, 0, event.jpeg.length, options);
+        }
+        final Bitmap decoded = bitmap;
+        try {
+            record.put("decodePass", decoded != null);
+            record.put("success", event.valid && decoded != null);
+            final String serialized = writeResultFiles(record, event.valid ? event.jpeg : null);
+            main.post(
+                    () -> {
+                        if (destroyed) return;
+                        if (decoded != null) preview.setImageBitmap(decoded);
+                        reports.add(record);
+                        result.setText(summary() + "\n本轮\n" + serialized);
+                        status.setText(
+                                event.valid
+                                        ? "整图 CRC 校验通过且 END ACK 写响应成功，实测路径见固件日志"
+                                        : "图片 CRC 或长度校验失败，已确认错误回执");
+                    });
+        } catch (Exception e) {
+            main.post(
+                    () -> {
+                        if (!destroyed) result.setText("后台保存报告失败 " + e.getMessage());
+                    });
+        }
+    }
+
+    private void store(JSONObject record, byte[] jpeg) throws Exception {
+        String serialized = writeResultFiles(record, jpeg);
         reports.add(record);
-        result.setText(summary() + "\n本轮\n" + record.toString(2));
+        result.setText(summary() + "\n本轮\n" + serialized);
     }
 
     private String summary() {
@@ -1049,6 +1095,7 @@ public final class PhotoPathsActivity extends Activity {
         stopScan();
         if (data != null) data.close();
         if (control != null) control.close();
+        ioExecutor.shutdownNow();
         main.removeCallbacksAndMessages(null);
         super.onDestroy();
     }

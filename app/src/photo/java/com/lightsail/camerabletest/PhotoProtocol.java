@@ -1,9 +1,11 @@
 package com.lightsail.camerabletest;
 
+import java.util.Arrays;
 import java.util.zip.CRC32;
 
-/** CA71 v1 照片接收器。只在单一连接的串行事件线程调用。 */
+/** CA71 v2 照片接收器。只在单一连接的串行事件线程调用。 */
 public final class PhotoProtocol {
+    public static final int VERSION = 2;
     public static final int MAX_SIZE = 512 * 1024;
 
     public static final class Event {
@@ -33,8 +35,8 @@ public final class PhotoProtocol {
     }
 
     private byte[] image;
-    private int session, received, window, packets;
-    private long expectedCrc;
+    private int session, received;
+    private final CRC32 crc = new CRC32();
 
     public boolean active() {
         return image != null;
@@ -46,7 +48,8 @@ public final class PhotoProtocol {
 
     public void reset() {
         image = null;
-        received = packets = 0;
+        received = 0;
+        crc.reset();
     }
 
     public static boolean isPhoto(byte[] frame) {
@@ -54,22 +57,20 @@ public final class PhotoProtocol {
     }
 
     public Event accept(byte[] frame) {
-        if (!isPhoto(frame) || frame.length < 6 || frame[2] != 1)
+        if (!isPhoto(frame) || frame.length < 6 || frame[2] != VERSION)
             throw new IllegalArgumentException("照片帧头或版本错误");
         int type = frame[3] & 255, incoming = u16(frame, 4);
         if (type == 1) {
             if (active()) throw new IllegalArgumentException("上一张照片尚未结束就收到 START");
-            if (frame.length != 17) throw new IllegalArgumentException("START 长度错误");
-            long size = u32(frame, 6);
-            int prn = frame[14] & 255;
-            if (size == 0 || size > MAX_SIZE || prn == 0)
-                throw new IllegalArgumentException("图片大小或 PRN 超出范围");
-            image = new byte[(int) size];
+            if (frame.length != 12) throw new IllegalArgumentException("START 长度错误");
+            long limit = u32(frame, 6);
+            if (limit == 0 || limit > MAX_SIZE)
+                throw new IllegalArgumentException("图片大小上限超出范围");
+            image = new byte[(int) limit];
             session = incoming;
-            received = packets = 0;
-            window = prn;
-            expectedCrc = u32(frame, 10);
-            return event(type, ack(1, 0, 0), null, expectedCrc, true);
+            received = 0;
+            crc.reset();
+            return new Event(type, session, 0, 0, ack(1, 0, 0), null, 0, true);
         }
         if (!active() || session != incoming) throw new IllegalArgumentException("照片会话不匹配");
         if (type == 2) {
@@ -82,40 +83,27 @@ public final class PhotoProtocol {
                 throw new IllegalArgumentException("图片分片缺失、重复或偏移越界");
             System.arraycopy(frame, 12, image, received, payload);
             received += payload;
-            packets++;
-            byte[] response = null;
-            if (packets >= window || received == image.length) {
-                response = ack(2, 0, 0);
-                packets = 0;
-            }
-            return event(type, response, null, expectedCrc, true);
+            crc.update(frame, 12, payload);
+            return new Event(type, session, received, 0, null, null, 0, true);
         }
         if (type == 3) {
             if (frame.length != 14) throw new IllegalArgumentException("END 长度错误");
-            CRC32 crc = new CRC32();
-            crc.update(image, 0, received);
+            long declaredSize = u32(frame, 6);
             long actual = crc.getValue();
-            boolean valid =
-                    received == image.length
-                            && u32(frame, 6) == image.length
-                            && u32(frame, 10) == expectedCrc
-                            && actual == expectedCrc;
-            Event result =
-                    event(type, ack(3, valid ? 0 : 1, actual), valid ? image : null, actual, valid);
-            image = null;
+            boolean valid = received > 0 && declaredSize == received && u32(frame, 10) == actual;
+            Event result = new Event(type, session, received, received,
+                    ack(3, valid ? 0 : 1, actual), valid ? Arrays.copyOf(image, received) : null,
+                    actual, valid);
+            reset();
             return result;
         }
         throw new IllegalArgumentException("未知照片帧类型");
     }
 
-    private Event event(int type, byte[] ack, byte[] jpeg, long crc, boolean valid) {
-        return new Event(type, session, received, image.length, ack, jpeg, crc, valid);
-    }
-
     private byte[] ack(int phase, int status, long crc) {
         byte[] out = new byte[16];
         put16(out, 0, 0xCA71);
-        out[2] = 1;
+        out[2] = VERSION;
         out[3] = 4;
         put16(out, 4, session);
         out[6] = (byte) phase;
