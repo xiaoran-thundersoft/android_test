@@ -186,10 +186,10 @@ public final class PhotoPathsActivity extends Activity {
     private void updateInstructions() {
         classicOptions.setVisibility(route == 3 ? View.VISIBLE : View.GONE);
         String[] text = {
-            "App 连接主耳后，在主耳串口执行 ble_photo_sample 0/1/2，真拍用 ble_camera_test 0 85 1。",
+            "App 连接主耳后，在主耳串口执行 ble_photo_sample 0/1/2，真拍用 ble_camera_test 2 75 1。",
             "供旧版 TWS 中继固件复测。当前耳机固件的副耳照片命令使用方案 2。",
             "连接主耳后自动发现副耳 " + DIRECT_ADDRESS + "。两耳均可用 ble_photo_sample 1 测样图，"
-                    + "或用 ble_camera_test 0 85 1 真拍。请依次在两耳触发，结果按实际收图通道记录。",
+                    + "或用 ble_camera_test 2 75 1 真拍。请依次在两耳触发，结果按实际收图通道记录。",
             "先保留主耳控制连接，再从已配对 BT 设备连接经典 GATT 照片服务。当前基线固件尚未提供该服务。用固件日志区分副耳直传与主耳中继。"
         };
         instructions.setText(text[route] + "\n照片由耳机串口触发，端到端时间见触发耳机的日志。");

@@ -11,7 +11,7 @@
 
 | 页面路径 | 手机连接方式 | 耳机侧操作和前提 |
 | --- | --- | --- |
-| 主耳 BLE 基线 | 主耳控制连接同时接收照片 | 主耳 `ble_photo_sample 0/1/2` 或 `ble_camera_test 0 85 1` |
+| 主耳 BLE 基线 | 主耳控制连接同时接收照片 | 主耳 `ble_photo_sample 0/1/2` 或 `ble_camera_test 2 75 1` |
 | 方案 1 | 保持主耳连接 | 副耳 `photo_relay on`，等待握手后 `ble_photo_sample 0/1/2` 或真拍 |
 | 方案 2 | 保持主耳连接，再扫描并选中副耳照片广播，点击“连接所选照片端” | 固件必须已实现独立身份和照片服务。当前 photo_tws_baseline 固件尚未实现此通道。可在页面填配套固件的 Service/TX/RX UUID |
 | 方案 3 | 保持主耳连接，点击“列出已配对 BT 设备”，选择真实经典端点，再连接照片端 | 固件必须已启用经典 GATT 照片服务。当前 photo_tws_baseline 固件尚未实现此通道。App 显式请求 TRANSPORT_BREDR，跳过 LE MTU/PHY 请求 |

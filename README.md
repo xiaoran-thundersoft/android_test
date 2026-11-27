@@ -17,7 +17,7 @@ START/DATA/END acknowledgements required by the earphone firmware.
 
 1. Install `app-debug.apk`, grant Bluetooth permissions, then turn on Bluetooth.
 2. Tap **扫描耳机**, select the intended earphone, and wait for **测试通道已就绪**.
-3. In the earphone eShell, run `camera_ble_test 0 85 1`.
+3. In the earphone eShell, run `camera_ble_test 2 75 1`.
 4. The APK displays image bytes, APP receive duration, APP receive throughput, and CRC.
    The earphone `[CAM_BLE_TEST]` line is the authoritative end-to-end measurement because
    it ends only after the APP END ACK has been received.
