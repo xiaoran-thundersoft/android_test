@@ -509,6 +509,7 @@ public final class PhotoPathsActivity extends Activity {
         BluetoothGatt connection;
         BluetoothGattCharacteristic tx, rx;
         final ArrayDeque<PendingAck> writes = new ArrayDeque<>();
+        final ArrayDeque<byte[]> earlyFrames = new ArrayDeque<>();
         PendingAck inflight;
         boolean ready, closed, subscribed, mtuKnown;
         int mtu = 23, txPhy, rxPhy;
@@ -557,6 +558,7 @@ public final class PhotoPathsActivity extends Activity {
             main.removeCallbacks(operationTimeout);
             main.removeCallbacks(ackTimeout);
             writes.clear();
+            earlyFrames.clear();
             inflight = null;
             tx = null;
             rx = null;
@@ -732,25 +734,20 @@ public final class PhotoPathsActivity extends Activity {
                                     main.removeCallbacks(operationTimeout);
                                     if (discoveredNs != 0)
                                         main.postDelayed(operationTimeout, 15000);
-                                    if (transport == BluetoothDevice.TRANSPORT_LE) {
-                                        g.requestConnectionPriority(
-                                                BluetoothGatt.CONNECTION_PRIORITY_HIGH);
-                                        if (Build.VERSION.SDK_INT >= 26) {
-                                            main.postDelayed(
-                                                    () -> {
-                                                        if (current(g)
-                                                                && txPhy
-                                                                        != BluetoothDevice
-                                                                                .PHY_LE_2M) {
-                                                            g.setPreferredPhy(
-                                                                    BluetoothDevice.PHY_LE_2M_MASK,
-                                                                    BluetoothDevice.PHY_LE_2M_MASK,
-                                                                    BluetoothDevice
-                                                                            .PHY_OPTION_NO_PREFERRED);
-                                                        }
-                                                    },
-                                                    200);
-                                        }
+                                    if (transport == BluetoothDevice.TRANSPORT_LE
+                                            && Build.VERSION.SDK_INT >= 26) {
+                                        main.postDelayed(
+                                                () -> {
+                                                    if (current(g)
+                                                            && txPhy != BluetoothDevice.PHY_LE_2M) {
+                                                        g.setPreferredPhy(
+                                                                BluetoothDevice.PHY_LE_2M_MASK,
+                                                                BluetoothDevice.PHY_LE_2M_MASK,
+                                                                BluetoothDevice
+                                                                        .PHY_OPTION_NO_PREFERRED);
+                                                    }
+                                                },
+                                                200);
                                     }
                                     updateState();
                                     status.setText(
@@ -758,6 +755,9 @@ public final class PhotoPathsActivity extends Activity {
                                                     ? "照片连接已就绪，等待副耳 JPEG"
                                                     : "测试通道已就绪，按页面提示在耳机串口触发照片");
                                     if (primary) startPhotoScan();
+                                    while (!closed && ready && !earlyFrames.isEmpty()) {
+                                        receive(Endpoint.this, earlyFrames.remove());
+                                    }
                                 });
                     }
 
@@ -818,6 +818,10 @@ public final class PhotoPathsActivity extends Activity {
     }
 
     private void receive(Endpoint endpoint, byte[] frame) {
+        if (endpoint.subscribed && !endpoint.ready && PhotoProtocol.isPhoto(frame)) {
+            if (endpoint.earlyFrames.size() < 8) endpoint.earlyFrames.add(frame);
+            return;
+        }
         // 一次只处理一张照片，防止两条连接上的分片和回执串到同一个会话。
         if ((receiving != null && receiving != endpoint)
                 || !acceptsPhotosFrom(endpoint)
