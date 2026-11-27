@@ -123,7 +123,7 @@ public final class PhotoPathsActivity extends Activity {
         triggerMode =
                 spinner(
                         classicOptions,
-                        new String[] {"真拍 res=0 qp=85", "样图 0", "样图 1", "样图 2"});
+                        new String[] {"真拍 res=2 qp=75", "样图 0", "样图 1", "样图 2"});
         button(classicOptions, "触发左耳拍照", () -> sendRemoteTrigger(1));
         button(classicOptions, "触发右耳拍照", () -> sendRemoteTrigger(2));
         button(classicOptions, "触发双耳同时拍照", () -> sendRemoteTrigger(3));
@@ -225,10 +225,10 @@ public final class PhotoPathsActivity extends Activity {
     private void updateInstructions() {
         classicOptions.setVisibility(route == CLASSIC_ROUTE ? View.VISIBLE : View.GONE);
         String[] text = {
-            "App 连接主耳后，在主耳串口执行 ble_photo_sample 0/1/2，真拍用 ble_camera_test 0 85 1。",
+            "App 连接主耳后，在主耳串口执行 ble_photo_sample 0/1/2，真拍用 ble_camera_test 2 75 1。",
             "供旧版 TWS 中继固件复测。当前耳机固件的副耳照片命令使用方案 2。",
             "连接主耳后自动发现副耳 " + DIRECT_ADDRESS + "。两耳均可用 ble_photo_sample 1 测样图，"
-                    + "或用 ble_camera_test 0 85 1 真拍。请依次在两耳触发，结果按实际收图通道记录。",
+                    + "或用 ble_camera_test 2 75 1 真拍。请依次在两耳触发，结果按实际收图通道记录。",
             "方案 3：无需先建立 BLE 控制连接，点击“列出已配对 BT 设备”并选择耳机连接 BR/EDR 照片服务（9477de11）。"
                     + "就绪后可用下方按钮或串口触发左/右/双耳拍照，副耳会主动切换为主耳传输。"
         };
@@ -480,8 +480,8 @@ public final class PhotoPathsActivity extends Activity {
             return;
         }
         int mode = triggerMode == null ? 0 : triggerMode.getSelectedItemPosition();
-        byte res = 0;
-        byte qp = 85;
+        byte res = 2;
+        byte qp = 75;
         byte sample = mode == 0 ? (byte) -1 : (byte) (mode - 1);
         byte[] cmd =
                 new byte[] {(byte) 0x71, (byte) 0xCA, 2, 5, (byte) targetMask, res, qp, sample};
