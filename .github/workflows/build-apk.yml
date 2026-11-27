@@ -17,6 +17,12 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.7'
+      - name: Run protocol and connection-order checks
+        run: |
+          mkdir -p /tmp/photo_test
+          javac -d /tmp/photo_test app/src/photo/java/com/lightsail/camerabletest/PhotoProtocol.java tests/PhotoProtocolTest.java
+          java -cp /tmp/photo_test PhotoProtocolTest
+          python3 tests/test_photo_connection_order.py
       - run: gradle --no-daemon :app:assembleDebug
       - uses: actions/upload-artifact@v4
         with:

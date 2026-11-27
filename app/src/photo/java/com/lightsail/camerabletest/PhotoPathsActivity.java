@@ -36,7 +36,12 @@ public final class PhotoPathsActivity extends Activity {
             UUID.fromString("9477de01-ec3c-4976-b014-eee956ca0d29");
     private static final UUID DIRECT_TX = UUID.fromString("9477de02-ec3c-4976-b014-eee956ca0d29");
     private static final UUID DIRECT_RX = UUID.fromString("9477de03-ec3c-4976-b014-eee956ca0d29");
+    private static final UUID BR_PHOTO_SERVICE =
+            UUID.fromString("9477de11-ec3c-4976-b014-eee956ca0d29");
+    private static final UUID BR_PHOTO_TX = UUID.fromString("9477de12-ec3c-4976-b014-eee956ca0d29");
+    private static final UUID BR_PHOTO_RX = UUID.fromString("9477de13-ec3c-4976-b014-eee956ca0d29");
     private static final int DIRECT_ROUTE = 2;
+    private static final int CLASSIC_ROUTE = 3;
     private static final String DIRECT_ADDRESS = "A0:90:B5:0C:64:9A";
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final String[] ROUTES = {
@@ -49,8 +54,8 @@ public final class PhotoPathsActivity extends Activity {
     private BluetoothAdapter adapter;
     private BluetoothLeScanner scanner;
     private boolean scanning, destroyed;
-    private int selected = -1, route = DIRECT_ROUTE;
-    private Spinner routeView, workload;
+    private int selected = -1, route = CLASSIC_ROUTE;
+    private Spinner routeView, workload, triggerMode;
     private LinearLayout classicOptions;
     private EditText serviceInput, txInput, rxInput;
     private TextView status, result, controlState, dataState, instructions;
@@ -62,7 +67,22 @@ public final class PhotoPathsActivity extends Activity {
     private TextView selectedDevice;
     private Endpoint control, data;
     private Endpoint receiving;
-    private long receiveStart, lastProgress;
+    private BluetoothDevice lastClassicDevice;
+    private boolean classicAutoReconnect;
+    private int classicReconnectCount;
+    private long receiveStart, lastProgress, lastTriggerNs, lastEndAckNs;
+    private final Runnable classicReconnectTask =
+            () -> {
+                if (destroyed || !classicAutoReconnect || route != CLASSIC_ROUTE || lastClassicDevice == null) {
+                    return;
+                }
+                if (data != null && !data.closed) return;
+                try {
+                    openClassicEndpoint(lastClassicDevice);
+                } catch (IllegalArgumentException e) {
+                    status.setText("BR/EDR 自动重连失败 " + e.getMessage());
+                }
+            };
     private JSONObject trial;
     private PhotoProtocol.Event completed;
     private final PhotoProtocol protocol = new PhotoProtocol();
@@ -87,7 +107,7 @@ public final class PhotoPathsActivity extends Activity {
         TextView title = label(root, "TWS 照片三路径验证");
         title.setTextSize(22);
         routeView = spinner(root, ROUTES);
-        routeView.setSelection(DIRECT_ROUTE);
+        routeView.setSelection(CLASSIC_ROUTE);
         workload = spinner(root, new String[] {"无线空闲", "A2DP 播歌中（手动标记）"});
         instructions = label(root, "");
         label(root, "副耳照片地址 " + DIRECT_ADDRESS);
@@ -95,11 +115,18 @@ public final class PhotoPathsActivity extends Activity {
         classicOptions = new LinearLayout(this);
         classicOptions.setOrientation(LinearLayout.VERTICAL);
         root.addView(classicOptions);
-        serviceInput = input(classicOptions, "经典照片服务 UUID", CONTROL_SERVICE.toString());
-        txInput = input(classicOptions, "照片通知 TX UUID", CONTROL_TX.toString());
-        rxInput = input(classicOptions, "照片回执 RX UUID", CONTROL_RX.toString());
+        serviceInput = input(classicOptions, "经典照片服务 UUID", BR_PHOTO_SERVICE.toString());
+        txInput = input(classicOptions, "照片通知 TX UUID", BR_PHOTO_TX.toString());
+        rxInput = input(classicOptions, "照片回执 RX UUID", BR_PHOTO_RX.toString());
         button(classicOptions, "列出已配对 BT 设备", this::listBonded);
         button(classicOptions, "连接所选经典照片端", () -> connectSelected(false));
+        triggerMode =
+                spinner(
+                        classicOptions,
+                        new String[] {"真拍 res=0 qp=85", "样图 0", "样图 1", "样图 2"});
+        button(classicOptions, "触发左耳拍照", () -> sendRemoteTrigger(1));
+        button(classicOptions, "触发右耳拍照", () -> sendRemoteTrigger(2));
+        button(classicOptions, "触发双耳同时拍照", () -> sendRemoteTrigger(3));
         deviceRows =
                 new ArrayAdapter<>(this, android.R.layout.simple_list_item_single_choice, rows);
         button(root, "选择设备 · 可滚动查看全部", this::showDevicePicker);
@@ -109,6 +136,10 @@ public final class PhotoPathsActivity extends Activity {
                 root,
                 "停止等待并断开照片连接",
                 () -> {
+                    classicAutoReconnect = false;
+                    main.removeCallbacks(classicReconnectTask);
+                    lastEndAckNs = 0;
+                    lastTriggerNs = 0;
                     stopPhotoScan();
                     closeData();
                 });
@@ -123,6 +154,10 @@ public final class PhotoPathsActivity extends Activity {
                 root,
                 "本轮停止并断开连接",
                 () -> {
+                    classicAutoReconnect = false;
+                    main.removeCallbacks(classicReconnectTask);
+                    lastEndAckNs = 0;
+                    lastTriggerNs = 0;
                     stopPhotoScan();
                     failTrial("用户停止");
                     closeData();
@@ -138,6 +173,10 @@ public final class PhotoPathsActivity extends Activity {
                     public void onItemSelected(
                             AdapterView<?> parent, View v, int position, long id) {
                         if (route != position) {
+                            classicAutoReconnect = false;
+                            main.removeCallbacks(classicReconnectTask);
+                            lastEndAckNs = 0;
+                            lastTriggerNs = 0;
                             stopPhotoScan();
                             failTrial("切换测试路径");
                             closeData();
@@ -184,15 +223,16 @@ public final class PhotoPathsActivity extends Activity {
     }
 
     private void updateInstructions() {
-        classicOptions.setVisibility(route == 3 ? View.VISIBLE : View.GONE);
+        classicOptions.setVisibility(route == CLASSIC_ROUTE ? View.VISIBLE : View.GONE);
         String[] text = {
             "App 连接主耳后，在主耳串口执行 ble_photo_sample 0/1/2，真拍用 ble_camera_test 0 85 1。",
             "供旧版 TWS 中继固件复测。当前耳机固件的副耳照片命令使用方案 2。",
             "连接主耳后自动发现副耳 " + DIRECT_ADDRESS + "。两耳均可用 ble_photo_sample 1 测样图，"
                     + "或用 ble_camera_test 0 85 1 真拍。请依次在两耳触发，结果按实际收图通道记录。",
-            "先保留主耳控制连接，再从已配对 BT 设备连接经典 GATT 照片服务。当前基线固件尚未提供该服务。用固件日志区分副耳直传与主耳中继。"
+            "方案 3：无需先建立 BLE 控制连接，点击“列出已配对 BT 设备”并选择耳机连接 BR/EDR 照片服务（9477de11）。"
+                    + "就绪后可用下方按钮或串口触发左/右/双耳拍照，副耳会主动切换为主耳传输。"
         };
-        instructions.setText(text[route] + "\n照片由耳机串口触发，端到端时间见触发耳机的日志。");
+        instructions.setText(text[route] + "\n方案 3 支持手机按钮远程触发或耳机串口触发。");
     }
 
     private boolean permissions() {
@@ -418,6 +458,46 @@ public final class PhotoPathsActivity extends Activity {
         showDevicePicker();
     }
 
+    private void openClassicEndpoint(BluetoothDevice device) {
+        UUID svc = UUID.fromString(serviceInput.getText().toString().trim());
+        UUID tx = UUID.fromString(txInput.getText().toString().trim());
+        UUID rx = UUID.fromString(rxInput.getText().toString().trim());
+        Endpoint endpoint =
+                new Endpoint(false, BluetoothDevice.TRANSPORT_BREDR, svc, tx, rx);
+        closeData();
+        data = endpoint;
+        endpoint.open(device);
+        updateState();
+    }
+
+    private void sendRemoteTrigger(int targetMask) {
+        if (route != CLASSIC_ROUTE) {
+            status.setText("请先切换到方案 3 · GATT over BR/EDR");
+            return;
+        }
+        if (data == null || !data.ready) {
+            status.setText("BR/EDR 照片通道尚未就绪");
+            return;
+        }
+        int mode = triggerMode == null ? 0 : triggerMode.getSelectedItemPosition();
+        byte res = 0;
+        byte qp = 85;
+        byte sample = mode == 0 ? (byte) -1 : (byte) (mode - 1);
+        byte[] cmd =
+                new byte[] {(byte) 0x71, (byte) 0xCA, 2, 5, (byte) targetMask, res, qp, sample};
+        lastTriggerNs = System.nanoTime();
+        lastEndAckNs = 0;
+        data.queue(
+                cmd,
+                () ->
+                        status.setText(
+                                "已确认远程拍照指令 mask="
+                                        + targetMask
+                                        + " mode="
+                                        + (mode == 0 ? "真拍" : "样图" + sample)));
+        status.setText("已下发远程拍照指令 mask=" + targetMask);
+    }
+
     private void connectSelected(boolean primary) {
         if (!bluetoothReady()) return;
         if (!primary && route == DIRECT_ROUTE) {
@@ -433,24 +513,33 @@ public final class PhotoPathsActivity extends Activity {
             status.setText("当前路径使用主耳控制连接，无需第二条手机连接");
             return;
         }
-        if (!primary && (control == null || !control.ready)) {
+        if (!primary && route != CLASSIC_ROUTE && (control == null || !control.ready)) {
             status.setText("请先连接主耳并等控制通道就绪");
             return;
         }
         BluetoothDevice device = new ArrayList<>(devices.values()).get(selected);
         try {
+            stopScan();
+            failTrial("重新建立连接");
+            if (!primary && route == CLASSIC_ROUTE) {
+                lastClassicDevice = device;
+                classicAutoReconnect = true;
+                classicReconnectCount = 0;
+                lastEndAckNs = 0;
+                main.removeCallbacks(classicReconnectTask);
+                openClassicEndpoint(device);
+                return;
+            }
             UUID svc =
                     primary
                             ? CONTROL_SERVICE
                             : UUID.fromString(serviceInput.getText().toString().trim());
             UUID tx = primary ? CONTROL_TX : UUID.fromString(txInput.getText().toString().trim());
             UUID rx = primary ? CONTROL_RX : UUID.fromString(rxInput.getText().toString().trim());
-            stopScan();
-            failTrial("重新建立连接");
             Endpoint endpoint =
                     new Endpoint(
                             primary,
-                            primary || route != 3
+                            primary || route != CLASSIC_ROUTE
                                     ? BluetoothDevice.TRANSPORT_LE
                                     : BluetoothDevice.TRANSPORT_BREDR,
                             svc,
@@ -575,10 +664,18 @@ public final class PhotoPathsActivity extends Activity {
 
         void fail(String reason) {
             if (closed) return;
-            if (receiving == this || (primary && receiving != null)) failTrial(reason);
+            boolean reconnectClassic =
+                    !primary
+                            && route == CLASSIC_ROUTE
+                            && classicAutoReconnect
+                            && lastClassicDevice != null
+                            && !destroyed
+                            && classicReconnectCount < 10;
+            if (receiving == this || (primary && route != CLASSIC_ROUTE && receiving != null))
+                failTrial(reason);
             if (primary) {
                 stopPhotoScan();
-                if (data != null && data.discoveredNs != 0) closeData();
+                if (route != CLASSIC_ROUTE && data != null && data.discoveredNs != 0) closeData();
             }
             if (discoveredNs != 0 && !photoStarted) {
                 try {
@@ -595,8 +692,16 @@ public final class PhotoPathsActivity extends Activity {
                 }
             }
             close();
-            if (discoveredNs != 0 && data == this) data = null;
-            status.setText(reason);
+            if ((discoveredNs != 0 || route == CLASSIC_ROUTE) && data == this) data = null;
+            if (reconnectClassic) {
+                classicReconnectCount++;
+                status.setText(
+                        "BR/EDR 连接断开，200ms 后自动重连 (" + classicReconnectCount + "/10): " + reason);
+                main.removeCallbacks(classicReconnectTask);
+                main.postDelayed(classicReconnectTask, 200);
+            } else {
+                status.setText(reason);
+            }
             updateState();
             if (discoveredNs != 0) startPhotoScan();
         }
@@ -732,6 +837,9 @@ public final class PhotoPathsActivity extends Activity {
                                     ready = true;
                                     readyMs = (System.nanoTime() - connectNs) / 1000000;
                                     main.removeCallbacks(operationTimeout);
+                                    if (!primary && route == CLASSIC_ROUTE) {
+                                        classicReconnectCount = 0;
+                                    }
                                     if (discoveredNs != 0)
                                         main.postDelayed(operationTimeout, 15000);
                                     if (transport == BluetoothDevice.TRANSPORT_LE
@@ -753,7 +861,9 @@ public final class PhotoPathsActivity extends Activity {
                                     status.setText(
                                             discoveredNs != 0
                                                     ? "照片连接已就绪，等待副耳 JPEG"
-                                                    : "测试通道已就绪，按页面提示在耳机串口触发照片");
+                                                    : transport == BluetoothDevice.TRANSPORT_BREDR
+                                                            ? "BR/EDR 照片通道已就绪，可触发左/右/双耳拍照"
+                                                            : "测试通道已就绪，按页面提示在耳机串口触发照片");
                                     if (primary) startPhotoScan();
                                     while (!closed && ready && !earlyFrames.isEmpty()) {
                                         receive(Endpoint.this, earlyFrames.remove());
@@ -828,7 +938,7 @@ public final class PhotoPathsActivity extends Activity {
                 || !endpoint.ready
                 || !PhotoProtocol.isPhoto(frame))
             return;
-        if (route >= 2 && (control == null || !control.ready)) {
+        if (route == DIRECT_ROUTE && (control == null || !control.ready)) {
             endpoint.fail("主耳控制连接已断开，本轮实验终止");
             return;
         }
@@ -862,7 +972,16 @@ public final class PhotoPathsActivity extends Activity {
                                     + endpoint.readyMs);
                     main.removeCallbacks(endpoint.operationTimeout);
                 }
-                trial.put("photoRequestToReceiveMs", JSONObject.NULL);
+                trial.put(
+                        "photoRequestToReceiveMs",
+                        lastTriggerNs > 0
+                                ? (receiveStart - lastTriggerNs) / 1000000.0
+                                : JSONObject.NULL);
+                trial.put(
+                        "interPhotoGapMs",
+                        lastEndAckNs > 0
+                                ? (receiveStart - lastEndAckNs) / 1000000.0
+                                : JSONObject.NULL);
                 trial.put(
                         "androidMtu",
                         endpoint.transport == BluetoothDevice.TRANSPORT_BREDR
@@ -880,6 +999,7 @@ public final class PhotoPathsActivity extends Activity {
             if (trial == null || receiving != endpoint)
                 throw new IllegalArgumentException("收到没有 START 的照片分片");
             trial.put("session", event.session);
+            trial.put("earSide", (event.session & 0x8000) != 0 ? "R" : "L");
             if (event.type == 3) trial.put("bytes", event.size);
             trial.put("received", event.received);
             main.removeCallbacks(receiveTimeout);
@@ -896,7 +1016,11 @@ public final class PhotoPathsActivity extends Activity {
             if (event.type == 3) {
                 trial.put("expectedCrc32", String.format(Locale.US, "%08X", PhotoProtocol.u32(frame, 10)));
                 completed = event;
-                trial.put("receiveMs", (System.nanoTime() - receiveStart) / 1000000.0);
+                double receiveMs = (System.nanoTime() - receiveStart) / 1000000.0;
+                trial.put("receiveMs", receiveMs);
+                trial.put(
+                        "payloadRateBps",
+                        receiveMs > 0 ? Math.round((event.size * 1000.0) / receiveMs) : 0);
                 trial.put("crc32", String.format(Locale.US, "%08X", event.crc));
                 trial.put("contentPass", event.valid);
                 trial.put("androidTxPhy", endpoint.txPhy);
@@ -915,6 +1039,7 @@ public final class PhotoPathsActivity extends Activity {
                                 endpoint.fail("报告保存失败 " + e.getMessage());
                                 return;
                             }
+                            lastEndAckNs = System.nanoTime();
                             main.removeCallbacks(receiveTimeout);
                             trial = null;
                             completed = null;
@@ -1093,6 +1218,8 @@ public final class PhotoPathsActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        classicAutoReconnect = false;
+        main.removeCallbacks(classicReconnectTask);
         stopPhotoScan();
         if (devicePicker != null) devicePicker.dismiss();
         failTrial("测试页面关闭");

@@ -16,7 +16,7 @@ android {
         applicationId 'com.lightsail.camerabletest.photos'
         minSdk 23
         targetSdk 35
-        versionCode 13
-        versionName '2.8-photo-stream-opt'
+        versionCode 14
+        versionName '2.9-photo-br'
     }
 }
